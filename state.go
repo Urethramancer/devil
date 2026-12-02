@@ -23,7 +23,9 @@ type App struct {
 
 	mu         sync.RWMutex
 	restartMu  sync.Mutex
+	buildMu    sync.Mutex
 	cmd        *exec.Cmd
+	waitDone   chan struct{}
 	env        []string // applied environment
 	pendingEnv []string // not yet applied
 	startTime  time.Time
@@ -53,7 +55,7 @@ func NewApp(program string, pargs, env []string, logBuf *LogBuffer) (*App, error
 	if err != nil {
 		return nil, err
 	}
-	if err = w.Add(path); err != nil {
+	if err = w.Add(filepath.Dir(path)); err != nil {
 		w.Close()
 		return nil, err
 	}
@@ -107,38 +109,56 @@ func (app *App) Start() error {
 		return err
 	}
 
+	waitDone := make(chan struct{})
 	app.cmd = cmd
+	app.waitDone = waitDone
 	app.startTime = time.Now()
 	app.running = true
 	app.restarts++
+
+	go func() {
+		err := cmd.Wait()
+		close(waitDone)
+		app.mu.Lock()
+		if app.cmd == cmd {
+			app.running = false
+			app.cmd = nil
+			app.waitDone = nil
+		}
+		app.mu.Unlock()
+		if err != nil {
+			ll.Err("Process exited: %s", err.Error())
+		}
+	}()
 	return nil
 }
 
-// Stop sends SIGINT to the child and waits up to 5 seconds before SIGKILL.
+// Stop sends SIGINT to the child process group and waits up to 5 seconds before SIGKILL.
 func (app *App) Stop() {
+	app.restartMu.Lock()
+	defer app.restartMu.Unlock()
+	app.stopLocked()
+}
+
+func (app *App) stopLocked() {
 	app.mu.Lock()
 	cmd := app.cmd
+	waitDone := app.waitDone
 	app.running = false
 	app.cmd = nil
+	app.waitDone = nil
 	app.mu.Unlock()
 
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
-	_ = cmd.Process.Signal(os.Interrupt)
-	done := make(chan error, 1)
-	go func() {
-		done <- cmd.Wait()
-	}()
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGINT)
 	select {
-	case err := <-done:
-		if err != nil {
-			ll.Err("Error shutting down: %s", err.Error())
-		}
+	case <-waitDone:
 	case <-time.After(5 * time.Second):
 		ll.Err("Process did not exit gracefully, killing")
-		_ = cmd.Process.Kill()
-		<-done
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		<-waitDone
 	}
 }
 
@@ -146,7 +166,7 @@ func (app *App) Stop() {
 func (app *App) Restart() {
 	app.restartMu.Lock()
 	defer app.restartMu.Unlock()
-	app.Stop()
+	app.stopLocked()
 	if err := app.Start(); err != nil {
 		if isNotFound(err) {
 			ll.Msg("Binary '%s' not found, retrying every 10s", app.program)
@@ -233,24 +253,33 @@ func (app *App) SetPendingEnv(vars []string) {
 	app.mu.Unlock()
 }
 
-// AddPendingEnv adds a single key=value pair to the pending list.
+// AddPendingEnv sets or adds a single key=value pair in the pending list.
 func (app *App) AddPendingEnv(k, v string) {
 	app.mu.Lock()
-	app.pendingEnv = append(app.pendingEnv, k+"="+v)
-	app.mu.Unlock()
+	defer app.mu.Unlock()
+	prefix := k + "="
+	entry := prefix + v
+	for i, e := range app.pendingEnv {
+		if strings.HasPrefix(e, prefix) {
+			app.pendingEnv[i] = entry
+			return
+		}
+	}
+	app.pendingEnv = append(app.pendingEnv, entry)
 }
 
-// RemovePendingEnv removes the first pending var matching the key prefix.
+// RemovePendingEnv removes any pending vars matching the key prefix.
 func (app *App) RemovePendingEnv(key string) {
 	app.mu.Lock()
 	defer app.mu.Unlock()
 	prefix := key + "="
-	for i, e := range app.pendingEnv {
-		if len(e) >= len(prefix) && e[:len(prefix)] == prefix {
-			app.pendingEnv = append(app.pendingEnv[:i], app.pendingEnv[i+1:]...)
-			return
+	out := app.pendingEnv[:0]
+	for _, e := range app.pendingEnv {
+		if !strings.HasPrefix(e, prefix) {
+			out = append(out, e)
 		}
 	}
+	app.pendingEnv = out
 }
 
 // ApplyEnv copies pending to applied and restarts the process.
@@ -357,6 +386,12 @@ func (app *App) PendingEnvEntries() []EnvEntry {
 // Build runs the configured build command, streams output to the log,
 // and restarts on success.
 func (app *App) Build() {
+	if !app.buildMu.TryLock() {
+		ll.Err("Build already in progress")
+		return
+	}
+	defer app.buildMu.Unlock()
+
 	app.mu.RLock()
 	buildCmd := app.buildCmd
 	app.mu.RUnlock()
@@ -455,7 +490,7 @@ func (app *App) Watcher() {
 			if !ok {
 				return
 			}
-			if !app.isWatching() {
+			if !app.isWatching() || filepath.Clean(ev.Name) != app.program {
 				continue
 			}
 			if ev.Op&(fsnotify.Create|fsnotify.Write) != 0 {
@@ -475,6 +510,9 @@ func (app *App) Watcher() {
 			}
 			ll.Err("Watcher error: %s", err.Error())
 		case <-app.quit:
+			if timer != nil {
+				timer.Stop()
+			}
 			return
 		}
 	}
@@ -497,6 +535,7 @@ func (app *App) MainLoop() {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
 	go app.Watcher()
+	defer app.w.Close()
 
 	for {
 		select {
@@ -504,15 +543,11 @@ func (app *App) MainLoop() {
 			app.Restart()
 		case sig := <-sigCh:
 			ll.Msg("Received %s, shutting down", sig)
-			app.mu.RLock()
-			cmd := app.cmd
-			app.mu.RUnlock()
-			if cmd != nil && cmd.Process != nil {
-				syscall.Kill(-cmd.Process.Pid, syscall.SIGINT)
-			}
 			app.Stop()
+			app.Quit()
 			return
 		case <-app.quit:
+			app.Stop()
 			return
 		}
 	}

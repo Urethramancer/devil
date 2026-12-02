@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"strings"
 
@@ -15,6 +16,7 @@ func main() {
 	opt := arg.New("devil", "Watch a binary and restart it when recompiled.")
 	opt.SetDefaultHelp(true)
 	opt.SetOption(arg.GroupDefault, "V", "version", "Print version and exit.", false, false, arg.VarBool, nil)
+	opt.SetOption(arg.GroupDefault, "b", "bind", "Web server bind address.", "127.0.0.1", false, arg.VarString, nil)
 	opt.SetOption(arg.GroupDefault, "p", "port", "Web server port.", "48128", false, arg.VarString, nil)
 	opt.SetOption(arg.GroupDefault, "e", "envfile", "File containing environment variable key-value pairs.", "", false, arg.VarString, nil)
 	opt.SetPositional("PROGRAM", "Program to run and keep running.", "", true, arg.VarString)
@@ -46,10 +48,13 @@ func main() {
 			e("Error loading environment file '%s': %s", envfile, err.Error())
 			os.Exit(2)
 		}
+	} else {
+		env = os.Environ()
 	}
 
 	program := opt.GetPosString("PROGRAM")
 	pargs := opt.GetPosStringSlice("ARGS")
+	bind := opt.GetString("bind")
 	port := opt.GetString("port")
 
 	logBuf := NewLogBuffer(5000)
@@ -60,7 +65,7 @@ func main() {
 		os.Exit(2)
 	}
 
-	go serve(app, ":"+port)
+	go serve(app, net.JoinHostPort(bind, port))
 
 	m("Watching %s running with arguments '%s'", program, strings.Join(pargs, " "))
 

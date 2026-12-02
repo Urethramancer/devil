@@ -26,8 +26,11 @@ body { display: flex; flex-direction: column; }
 #sidebar h3 { margin: 0 0 10px 0; font-size: 15px; color: #333; border-bottom: 1px solid #ddd; padding-bottom: 6px; }
 #sidebar section { margin-bottom: 20px; }
 #sidebar label { font-size: 13px; color: #555; display: block; margin-bottom: 4px; }
-#sidebar input[type=text], #sidebar input[type=text] { width: 100%; box-sizing: border-box; font-size: 13px; padding: 5px 8px; }
+#sidebar input[type=text] { width: 100%; box-sizing: border-box; font-size: 13px; padding: 5px 8px; }
 #sidebar button { font-size: 13px; }
+.dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; background: #666; vertical-align: middle; }
+.dot.on { background: #2ecc71; }
+.dot.off { background: #e74c3c; }
 .env-table { width: 100%; border-collapse: collapse; margin: 8px 0; font-size: 13px; }
 .env-table th { text-align: left; color: #555; padding: 4px 6px; border-bottom: 1px solid #ddd; }
 .env-table td { padding: 4px 6px; border-bottom: 1px solid #eee; font-family: monospace; word-break: break-all; }

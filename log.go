@@ -50,6 +50,9 @@ type LogBuffer struct {
 
 // NewLogBuffer returns a ring buffer holding up to max entries.
 func NewLogBuffer(max int) *LogBuffer {
+	if max <= 0 {
+		max = 1
+	}
 	return &LogBuffer{
 		buf:  make([]LogEntry, max),
 		max:  max,

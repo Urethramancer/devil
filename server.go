@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"syscall"
+	"time"
 
 	ll "github.com/grimdork/loglines"
 )
@@ -39,8 +40,10 @@ func serve(app *App, addr string) {
 	mux.Handle("/", webHandler())
 
 	srv := &http.Server{
-		Addr:    addr,
-		Handler: mux,
+		Addr:              addr,
+		Handler:           csrfMiddleware(mux),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	ln, err := net.Listen("tcp", addr)
@@ -54,9 +57,34 @@ func serve(app *App, addr string) {
 		srv.Close()
 	}()
 
-	ll.Msg("Web server: http://localhost%s", addr)
+	ll.Msg("Web server: http://%s", addr)
 	srv.Serve(ln)
 	ln.Close()
+}
+
+func csrfMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch:
+			if origin := r.Header.Get("Origin"); origin != "" {
+				u, err := url.Parse(origin)
+				if err != nil || u.Host != r.Host {
+					http.Error(w, "forbidden origin", http.StatusForbidden)
+					return
+				}
+			}
+			if r.Header.Get("X-Requested-With") == "" {
+				http.Error(w, "missing X-Requested-With header", http.StatusForbidden)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst interface{}) error {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	return json.NewDecoder(r.Body).Decode(dst)
 }
 
 func handleStatus(app *App) http.HandlerFunc {
@@ -77,7 +105,7 @@ func handleEnv(app *App) http.HandlerFunc {
 			var req struct {
 				Vars []string `json:"vars"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			if err := decodeJSON(w, r, &req); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
@@ -100,7 +128,7 @@ func handleEnvLoad(app *App) http.HandlerFunc {
 		var req struct {
 			Path string `json:"path"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := decodeJSON(w, r, &req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -125,7 +153,7 @@ func handleEnvAdd(app *App) http.HandlerFunc {
 			Key   string `json:"key"`
 			Value string `json:"value"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := decodeJSON(w, r, &req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -186,11 +214,13 @@ func handleEvents(app *App) http.HandlerFunc {
 
 		// Send backlog of last 200 lines
 		for _, entry := range app.logBuf.Lines(200) {
-			writeSSE(w, flusher, SSEEvent{
+			if err := writeSSE(w, flusher, SSEEvent{
 				Type: "log",
 				Time: entry.Time,
 				Line: entry.Line,
-			})
+			}); err != nil {
+				return
+			}
 		}
 
 		for {
@@ -265,7 +295,7 @@ func handleBuild(app *App) http.HandlerFunc {
 		var req struct {
 			Cmd string `json:"cmd"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err == nil && req.Cmd != "" {
+		if err := decodeJSON(w, r, &req); err == nil && req.Cmd != "" {
 			app.SetBuildCmd(req.Cmd)
 		}
 		go app.Build()

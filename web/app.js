@@ -120,18 +120,33 @@ function isSensitive(key) {
   return false;
 }
 
+function checkJSON(r) {
+  if (!r.ok) {
+    return r.text().then(function(t) {
+      throw new Error(t || r.statusText);
+    });
+  }
+  return r.json();
+}
+
+function reportError(err) {
+  if (err && err.message) {
+    addLogLine('', '>> ERROR: ' + err.message, true);
+  }
+}
+
 function fetchEnv() {
   fetch('/api/env')
-    .then(function(r) { return r.json(); })
+    .then(checkJSON)
     .then(function(data) {
       pendingEnv = (data.pending || []).map(function(e) {
-        return {key: e.key, value: e.value, masked: e.masked};
+        return {key: e.key, value: e.value, masked: e.masked, display: e.display || ''};
       });
       renderEnvList('env-current', data.current || [], false);
-      renderEnvList('env-pending', data.pending || [], true);
+      renderEnvList('env-pending', pendingEnv, true);
       updatePendingCount();
     })
-    .catch(function() {});
+    .catch(reportError);
 }
 
 function updatePendingCount() {
@@ -141,54 +156,90 @@ function updatePendingCount() {
 
 function renderEnvList(id, entries, editable) {
   var el = document.getElementById(id);
+  el.textContent = '';
   if (!entries || entries.length === 0) {
-    el.innerHTML = '<div style="color:#999;font-size:12px">(empty)</div>';
+    var empty = document.createElement('div');
+    empty.style.color = '#999';
+    empty.style.fontSize = '12px';
+    empty.textContent = '(empty)';
+    el.appendChild(empty);
     return;
   }
-  var html = '<table class="env-table">';
+  var table = document.createElement('table');
+  table.className = 'env-table';
   for (var i = 0; i < entries.length; i++) {
-    var e = entries[i];
-    html += '<tr data-key="' + escAttr(e.key) + '" data-idx="' + i + '">';
-    html += '<td style="max-width:120px">' + esc(e.key) + '</td>';
-    html += '<td style="max-width:140px">' + renderValueCell(e, i, editable) + '</td>';
-    if (editable) {
-      html += '<td><button class="rm" onclick="removeEnv(' + i + ')">&times;</button></td>';
-    }
-    html += '</tr>';
+    (function(idx, e) {
+      var tr = document.createElement('tr');
+      var tdKey = document.createElement('td');
+      tdKey.style.maxWidth = '120px';
+      tdKey.textContent = e.key;
+      tr.appendChild(tdKey);
+
+      var tdVal = document.createElement('td');
+      tdVal.style.maxWidth = '140px';
+      tdVal.appendChild(renderValueCell(e, idx, editable));
+      tr.appendChild(tdVal);
+
+      if (editable) {
+        var tdRm = document.createElement('td');
+        var btn = document.createElement('button');
+        btn.className = 'rm';
+        btn.textContent = '\u00d7';
+        btn.addEventListener('click', function() { removeEnv(idx); });
+        tdRm.appendChild(btn);
+        tr.appendChild(tdRm);
+      }
+      table.appendChild(tr);
+    })(i, entries[i]);
   }
-  html += '</table>';
-  el.innerHTML = html;
+  el.appendChild(table);
 }
 
 function renderValueCell(e, idx, editable) {
   var val = e.value;
   var key = e.key;
   if (editable) {
-    // Pending column
-    var display = e.masked && !(e._revealed) ? '&#8226;&#8226;&#8226;&#8226;&#8226;&#8226;&#8226;&#8226;' : esc(e.display || val);
     if (e._editing) {
-      return '<input type="text" id="edit-' + idx + '" value="' + escAttr(val) + '" ' +
-        'onblur="commitEdit(' + idx + ', this.value)" ' +
-        'onkeydown="if(event.key===\'Enter\')commitEdit(' + idx + ', this.value)" autofocus>';
+      var input = document.createElement('input');
+      input.type = 'text';
+      input.id = 'edit-' + idx;
+      input.value = val;
+      var committed = false;
+      var finish = function() {
+        if (committed) return;
+        committed = true;
+        commitEdit(idx, input.value);
+      };
+      input.addEventListener('blur', finish);
+      input.addEventListener('keydown', function(ev) {
+        if (ev.key === 'Enter') finish();
+      });
+      return input;
     }
-    var clickAction;
-    if (e.masked && !e._revealed) {
-      clickAction = 'toggleReveal(' + idx + ')';
+    var span = document.createElement('span');
+    span.className = 'env-val';
+    var hasHidden = e.masked || !!e.display;
+    if (hasHidden && !e._revealed) {
+      span.textContent = e.masked ? '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022' : e.display;
+      span.addEventListener('click', function() { toggleReveal(idx); });
     } else {
-      clickAction = 'startEdit(' + idx + ')';
+      span.textContent = val;
+      span.addEventListener('click', function() { startEdit(idx); });
     }
-    return '<span class="env-val" onclick="' + clickAction + '">' + display + '</span>';
-  } else {
-    // Current column
-    var revealed = currentRevealed[key];
-    var display = e.masked && !revealed ? '&#8226;&#8226;&#8226;&#8226;&#8226;&#8226;&#8226;&#8226;' : esc(e.display || val);
-    var cls = e.masked ? ' masked' : '';
-    return '<span class="env-val' + cls + '" onclick="toggleCurrentReveal(\'' + escAttrKey(key) + '\')">' + display + '</span>';
+    return span;
   }
-}
 
-function escAttrKey(s) {
-  return s.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  var revealed = !!currentRevealed[key];
+  var cSpan = document.createElement('span');
+  var cHidden = e.masked || !!e.display;
+  cSpan.className = 'env-val' + (e.masked ? ' masked' : '');
+  if (cHidden && !revealed) {
+    cSpan.textContent = e.masked ? '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022' : e.display;
+  } else {
+    cSpan.textContent = val;
+  }
+  cSpan.addEventListener('click', function() { toggleCurrentReveal(key); });
+  return cSpan;
 }
 
 function toggleCurrentReveal(key) {
@@ -202,11 +253,11 @@ function toggleCurrentReveal(key) {
 
 function fetchEnvCurrentOnly() {
   fetch('/api/env')
-    .then(function(r) { return r.json(); })
+    .then(checkJSON)
     .then(function(data) {
       renderEnvList('env-current', data.current || [], false);
     })
-    .catch(function() {});
+    .catch(reportError);
 }
 
 function toggleReveal(idx) {
@@ -232,6 +283,7 @@ function startEdit(idx) {
 function commitEdit(idx, newValue) {
   if (!pendingEnv[idx]) return;
   pendingEnv[idx].value = newValue;
+  pendingEnv[idx].display = '';
   pendingEnv[idx]._editing = false;
   delete pendingEnv[idx]._revealed;
   renderEnvList('env-pending', pendingEnv, true);
@@ -247,11 +299,23 @@ function addEnv() {
   var key = document.getElementById('add-key').value.trim();
   var val = document.getElementById('add-val').value.trim();
   if (!key) return;
-  pendingEnv.push({
+  var entry = {
     key: key,
     value: val,
-    masked: isSensitive(key)
-  });
+    masked: isSensitive(key),
+    display: ''
+  };
+  var updated = false;
+  for (var i = 0; i < pendingEnv.length; i++) {
+    if (pendingEnv[i].key === key) {
+      pendingEnv[i] = entry;
+      updated = true;
+      break;
+    }
+  }
+  if (!updated) {
+    pendingEnv.push(entry);
+  }
   document.getElementById('add-key').value = '';
   document.getElementById('add-val').value = '';
   renderEnvList('env-pending', pendingEnv, true);
@@ -263,50 +327,62 @@ function loadEnvFile() {
   if (!path) return;
   fetch('/api/env/load', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'devil' },
     body: JSON.stringify({ path: path })
   })
-    .then(function(r) { return r.json(); })
+    .then(checkJSON)
     .then(function(data) {
       pendingEnv = (data.pending || []).map(function(e) {
-        return {key: e.key, value: e.value, masked: e.masked};
+        return {key: e.key, value: e.value, masked: e.masked, display: e.display || ''};
       });
       renderEnvList('env-pending', pendingEnv, true);
       renderEnvList('env-current', data.current || [], false);
       updatePendingCount();
     })
-    .catch(function() {});
+    .catch(reportError);
 }
 
 function applyEnv() {
   var vars = pendingEnv.map(function(e) { return e.key + '=' + e.value; });
   fetch('/api/env', {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'devil' },
     body: JSON.stringify({ vars: vars })
   })
+    .then(checkJSON)
     .then(function() {
-      fetch('/api/env/apply', { method: 'POST' })
-        .then(function() {
-          pollStatus();
-          // Re-fetch env after restart
-          setTimeout(fetchEnv, 500);
-        })
-        .catch(function() {});
+      return fetch('/api/env/apply', {
+        method: 'POST',
+        headers: { 'X-Requested-With': 'devil' }
+      }).then(checkJSON);
     })
-    .catch(function() {});
+    .then(function() {
+      pollStatus();
+      fetchEnv();
+      setTimeout(pollStatus, 500);
+    })
+    .catch(reportError);
 }
 
 // --- Actions ---
 
 function api(action) {
-  fetch('/api/' + action, { method: 'POST' })
+  fetch('/api/' + action, {
+    method: 'POST',
+    headers: { 'X-Requested-With': 'devil' }
+  })
+    .then(checkJSON)
     .then(function() { pollStatus(); })
-    .catch(function() {});
+    .catch(reportError);
 }
 
 function signal(name) {
-  fetch('/api/signal/' + name, { method: 'POST' }).catch(function() {});
+  fetch('/api/signal/' + name, {
+    method: 'POST',
+    headers: { 'X-Requested-With': 'devil' }
+  })
+    .then(checkJSON)
+    .catch(reportError);
 }
 
 function build() {
@@ -315,9 +391,11 @@ function build() {
   saveBuildCmd();
   fetch('/api/build', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'devil' },
     body: JSON.stringify({ cmd: cmd })
-  }).catch(function() {});
+  })
+    .then(checkJSON)
+    .catch(reportError);
 }
 
 // --- Cookie helpers ---
@@ -343,16 +421,6 @@ function setCookie(name, value, days) {
   var d = new Date();
   d.setTime(d.getTime() + days * 86400000);
   document.cookie = name + '=' + value + ';expires=' + d.toUTCString() + ';path=/;SameSite=Lax';
-}
-
-// --- Utilities ---
-
-function esc(s) {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
-
-function escAttr(s) {
-  return s.replace(/'/g, "\\'").replace(/"/g, '&quot;');
 }
 
 // --- Draggable divider ---
